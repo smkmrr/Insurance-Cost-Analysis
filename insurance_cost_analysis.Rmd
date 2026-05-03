@@ -1,0 +1,456 @@
+---
+title: "Insurance Cost Analysis: Drivers and Predictive Modeling"
+author: "Ali Akyel"
+date: "2026-05-02"
+output: 
+  html_document:
+    toc: true
+    theme: flatly
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+# This chunk loads the necessary packages and hides the loading text from the final report
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(tidyverse)
+library(rpart)
+library(rpart.plot)
+```
+
+## 1. Data Loading
+First, I loaded the dataset into R and perform an initial inspection to understand its size, structure, and to identify any missing values.
+
+```{r data-loading}
+# Load the dataset
+insurance_data <- read_csv("insurance_costs.csv")
+
+# Remove the customer_id column as it provides no analytical insight
+insurance_data <- insurance_data %>%
+  select(-customer_id)
+
+# Verify the column is gone
+colnames(insurance_data)
+
+# Investigate dimensions and structure
+dim(insurance_data)
+str(insurance_data)
+
+# Check for missing values
+colSums(is.na(insurance_data))
+
+# Check for unique values in character columns to spot text inconsistencies
+lapply(insurance_data %>% select(where(is.character)), unique)
+
+```
+### Data Understanding Summary
+
+**Size and Structure:**
+Based on the `dim()` output, the dataset contains **1100** observations (rows) and **13** variables (columns) after removing the ID column. The structure is a standard rectangular data frame where each row represents an individual customer's record, and each column represents a specific attribute or historical data point for that customer.
+
+**Variable Types:**
+Based on the `str()` output, the dataset consists of two primary variable types:
+
+* **Numeric Variables:** These are continuous and discrete numbers, including `age`, `bmi`, `children`, `prior_accidents`, `prior_claims`, `annual_checkups`, and the target variable `charges`.
+
+* **Categorical Variables:** These are currently stored as character strings and include `sex`, `smoker`, `region`, `chronic_condition`, `exercise_level`, and `plan_type`.
+
+**Removing Non-Analytical Data:**
+I recognized that `customer_id` is purely an administrative identifier. Because it provides no statistical insight and could interfere with the regression algorithms later in the analysis, I permanently removed this column from the dataset.
+
+**Missing Values:**
+The `colSums()` check identified missing values in the dataset. There were missing values in the **bmi** column, **excercise_level** column and in the **annual_checkups** column. 
+
+**Data Inconsistencies:**
+While inspecting the categorical columns, I found formatting inconsistencies—such as mixed capitalization and 'NA' values. I standardized these before modeling.
+
+
+## 2. Data Cleaning and Preparation
+
+In this step, I handled missing values, standardized categorical data, ensured appropriate data types, and engineered new variables to better capture the drivers of insurance costs.
+
+### 2.1 Cleaning and Type Conversion
+To handle missing numeric values without introducing outlier bias, I imputed missing values in `bmi` and `annual_checkups` using the median. For missing categorical data in `exercise_level`, I dropped the incomplete rows to avoid guessing user behavior. I also standardized all text columns to lowercase to resolve the inconsistencies found in Step 1, and converted categorical character strings into ordered factors so the regression algorithm interprets them correctly.
+
+```{r data-cleaning}
+# 1. Impute missing numeric values with medians
+# 2. Standardize text to lowercase to fix inconsistencies
+# 3. Convert character strings to factors
+clean_data <- insurance_data %>%
+  mutate(
+    bmi = if_else(is.na(bmi), median(bmi, na.rm = TRUE), bmi),
+    annual_checkups = if_else(is.na(annual_checkups), median(annual_checkups, na.rm = TRUE), annual_checkups)
+  ) %>%
+  drop_na(exercise_level) %>%
+  mutate(across(where(is.character), str_to_lower)) %>%
+  mutate(
+    sex = as.factor(sex),
+    region = as.factor(region),
+    smoker = factor(smoker, levels = c("no", "yes")),
+    chronic_condition = factor(chronic_condition, levels = c("no", "yes")),
+    exercise_level = factor(exercise_level, levels = c("low", "medium", "high")),
+    plan_type = factor(plan_type, levels = c("basic", "standard", "premium"))
+  )
+```
+
+### 2.2 Justification for Variable Elimination
+Before building new features or running regressions, I needed to identify which variables actually drive insurance costs and which ones are just "noise." To do this without assumptions, I plotted every single categorical and numeric variable in the dataset against the target variable, `charges`.
+
+```{r exploratory-plots-all, message=FALSE, warning=FALSE, fig.height=10, fig.width=10}
+library(patchwork)
+
+# --- CATEGORICAL PLOTS ---
+# I removed the titles and explicitly named the x-axis for each plot
+p_sex <- ggplot(clean_data, aes(x = sex, y = charges, fill = sex)) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none") + xlab("Sex")
+
+p_region <- ggplot(clean_data, aes(x = region, y = charges, fill = region)) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none", axis.text.x = element_text(angle = 45, hjust = 1)) + xlab("Region")
+
+p_smoker <- ggplot(clean_data, aes(x = smoker, y = charges, fill = smoker)) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none") + xlab("Smoker Status")
+
+p_chronic <- ggplot(clean_data, aes(x = chronic_condition, y = charges, fill = chronic_condition)) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none") + xlab("Chronic Condition")
+
+p_exercise <- ggplot(clean_data, aes(x = exercise_level, y = charges, fill = exercise_level)) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none") + xlab("Exercise Level")
+
+p_plan <- ggplot(clean_data, aes(x = plan_type, y = charges, fill = plan_type)) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none") + xlab("Insurance Plan Type")
+
+categorical_grid <- (p_sex | p_region | p_smoker) / (p_chronic | p_exercise | p_plan)
+
+# --- NUMERIC PLOTS ---
+p_age <- ggplot(clean_data, aes(x = age, y = charges)) + 
+  geom_point(alpha = 0.3, color = "#2c7bb6") + geom_smooth(method = "lm", color = "red") + theme_minimal() + xlab("Age")
+
+p_bmi <- ggplot(clean_data, aes(x = bmi, y = charges)) + 
+  geom_point(alpha = 0.3, color = "#2c7bb6") + geom_smooth(method = "lm", color = "red") + theme_minimal() + xlab("BMI")
+
+p_checkups <- ggplot(clean_data, aes(x = annual_checkups, y = charges)) + 
+  geom_point(alpha = 0.3, color = "#2c7bb6") + geom_smooth(method = "lm", color = "red") + theme_minimal() + xlab("Annual Checkups")
+
+# Using xlab() here removes the "as.factor(...)" text from the axis
+p_children <- ggplot(clean_data, aes(x = as.factor(children), y = charges, fill = as.factor(children))) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none") + xlab("Number of Children")
+
+p_accidents <- ggplot(clean_data, aes(x = as.factor(prior_accidents), y = charges, fill = as.factor(prior_accidents))) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none") + xlab("Prior Accidents")
+
+p_claims <- ggplot(clean_data, aes(x = as.factor(prior_claims), y = charges, fill = as.factor(prior_claims))) + 
+  geom_boxplot() + theme_minimal() + theme(legend.position = "none") + xlab("Prior Claims")
+
+numeric_grid <- (p_age | p_bmi | p_checkups) / (p_children | p_accidents | p_claims)
+
+# Display both grids
+categorical_grid
+numeric_grid
+```
+
+**Elimination of Irrelevant Variables:**
+Based on the exploratory plots above, I have decided to eliminate `sex`, `region`, and `children` from my analysis. The boxplots for `sex` and `region` show almost identical median charges and cost distributions across all categories, suggesting they have no significant predictive power. Similarly, the children variable shows no clear linear or categorical trend that impacts insurance costs. By removing these three variables, I target reducing noise in the model and focusing on the factors that show a clear visual correlation with the target variable.
+
+### 2.3 Transition to Feature Engineering
+Instead of using the remaining variables in isolation, I am engineering three composite dimensions: **Physical Condition**, **Historical Risk**, and **Lifestyle**. This approach is motivated by the fact that insurance risks are rarely linear; they compound. For example, the financial impact of a chronic condition is significantly higher when combined with high BMI and older age. These dimensions allows my regression model to capture these complex interactions more effectively.
+
+
+### 2.4 Methodology for Determining Thresholds
+To ensure the categories in my engineered dimensions are objective, I combined recognized clinical standards with data-driven mathematical algorithms:
+
+1. **Clinical Standards (BMI):** For Body Mass Index, I applied the official World Health Organization (WHO) classifications: Underweight (< 18.5), Normal (18.5-24.9), Overweight (25-29.9), and Obese (≥ 30).
+2. **Recursive Partitioning (Age & Incidents):** I did not select the thresholds for Age and prior incidents arbitrarily. Instead, I used a Decision Tree (`rpart`) algorithm to mathematically determine the optimal "breaking points" where insurance costs significantly shift.
+
+```{r threshold-analysis, warning=FALSE, message=FALSE, fig.height=5, fig.width=10}
+# Using decision trees to find mathematical 'breaking points'
+# 1. Tree for Physical Thresholds (Age)
+physical_tree <- rpart(charges ~ age, data = clean_data, control = rpart.control(cp = 0.01))
+
+# 2. Tree for Incident Thresholds (Summing accidents and claims)
+incident_data <- clean_data %>% mutate(total_incidents = prior_accidents + prior_claims)
+incident_tree <- rpart(charges ~ total_incidents, data = incident_data, control = rpart.control(cp = 0.01))
+
+# Plot the results side-by-side
+par(mfrow = c(1, 2))
+rpart.plot(physical_tree, main = "Age Splits", box.palette = "RdBu")
+rpart.plot(incident_tree, main = "Incident Splits", box.palette = "RdBu")
+par(mfrow = c(1, 1)) # Reset plot parameters
+```
+
+**Threshold Observations:**
+Based on the decision trees generated above, I identified the following mathematical split points:
+
+* **Age:** The primary mathematical split occurred at **44** years of age. Customers under 44 have an average cost of roughly $9,091, while those 44 and older see a significant baseline jump to roughly $11,000.
+
+* **Incidents:** The incident tree confirms that risk levels shift significantly. Customers with a clean record (0 incidents) have the lowest average cost ($9,217). Costs jump to roughly $11,000 for customers with exactly 1 incident, and peak at roughly $13,000 for customers with 2 or more incidents.
+
+### 2.5 Defining the Engineered Dimensions
+Using the WHO guidelines and the data-driven thresholds identified above, I created three composite dimensions: **Physical Condition**, **Historical Risk**, and **Lifestyle**. 
+
+```{r feature-engineering}
+# Creating the engineered dimensions based on identified thresholds
+engineered_data <- clean_data %>%
+  mutate(
+    # Helper column for Age Threshold (proven by decision tree)
+    age_group = if_else(age < 44, "younger", "older"),
+    
+    # Applying WHO standard BMI categories
+    bmi_category = case_when(
+      bmi < 18.5 ~ "underweight",
+      bmi >= 18.5 & bmi < 25 ~ "normal",
+      bmi >= 25 & bmi < 30 ~ "overweight",
+      bmi >= 30 ~ "obese"
+    ),
+    
+    # Dimension 1: Physical Condition Matrix
+    physical_condition = case_when(
+      chronic_condition == "yes" & bmi_category == "obese" & age_group == "older" ~ "extreme_risk",
+      chronic_condition == "yes" | (bmi_category == "obese" & age_group == "older") ~ "high_risk",
+      bmi_category == "obese" & age_group == "younger" ~ "moderate_risk",
+      bmi_category == "overweight" & age_group == "older" ~ "moderate_risk",
+      TRUE ~ "baseline"
+    ),
+    
+    # Dimension 2: Historical Risk Matrix (proven by decision tree)
+    total_incidents = prior_accidents + prior_claims,
+    historical_risk = case_when(
+      total_incidents == 0 ~ "clean_record",
+      total_incidents == 1 ~ "minor_history",
+      total_incidents >= 2 ~ "frequent_claims"
+    ),
+    
+    # Dimension 3: Lifestyle Matrix
+    lifestyle = case_when(
+      smoker == "yes" & exercise_level == "low" ~ "high_risk",
+      smoker == "yes" & exercise_level %in% c("medium", "high") ~ "smoker_active",
+      smoker == "no" & exercise_level == "low" ~ "sedentary_nonsmoker",
+      smoker == "no" & exercise_level %in% c("medium", "high") ~ "healthy"
+    )
+  ) %>%
+  # Convert matrices to ordered factors
+  mutate(
+    physical_condition = factor(physical_condition, levels = c("baseline", "moderate_risk", "high_risk", "extreme_risk")),
+    historical_risk = factor(historical_risk, levels = c("clean_record", "minor_history", "frequent_claims")),
+    lifestyle = factor(lifestyle, levels = c("healthy", "sedentary_nonsmoker", "smoker_active", "high_risk"))
+  ) %>%
+  # Keep only target variable, new dimensions, and plan_type
+  select(charges, physical_condition, historical_risk, lifestyle, plan_type)
+```
+
+### 2.6 Explanation of the Engineered Dimensions
+To build an accurate predictive model, I designed these three dimensions to capture how different variables compound to multiply financial risk, rather than looking at them in isolation. 
+
+Here is exactly how I constructed these dimensions and what they mean:
+
+**1. Physical Condition Matrix**
+
+Insurance risk multiplies when age, excess weight, and chronic illnesses overlap. I used the WHO BMI standards and the decision tree's Age 44 threshold to categorize customers into four biological risk tiers:
+
+* **Extreme Risk:** Customers who hit all three risk factors: older (44+), clinically obese (BMI 30+), and suffering from a chronic condition.
+
+* **High Risk:** Customers who either have a chronic condition OR have the dangerous combination of being both older and obese.
+
+* **Moderate Risk:** Customers who have elevated physical strain, such as younger obese individuals or older overweight individuals.
+
+* **Baseline:** Generally healthy customers (normal/underweight) without chronic conditions.
+
+**2. Historical Risk Matrix**
+
+Past behavior is a strong predictor of future costs. Instead of treating prior claims and accidents as separate events, I summed them together into a `total_incidents` score to reflect a customer's overall track record:
+
+* **Frequent Claims:** Customers with 2 or more past incidents, indicating a high likelihood of future costs.
+
+* **Minor History:** Customers with exactly 1 past incident.
+
+* **Clean Record:** Customers with 0 past incidents.
+
+**3. Lifestyle Matrix**
+
+Behavioral choices highly influence healthcare costs. I combined smoking status and exercise levels to isolate the financial impact of daily habits:
+
+* **High Risk:** The most dangerous behavioral profile: smokers with low exercise levels.
+
+* **Smoker Active:** Smokers who try to offset the habit with medium to high exercise.
+
+* **Sedentary Non-Smoker:** Non-smokers who rarely exercise.
+
+* **Healthy:** Non-smokers who maintain medium to high exercise levels.
+
+**A Note on `plan_type`:**
+While I dropped noisy variables (like `sex` and `region`), I intentionally preserved `plan_type` in the final dataset without combining it into a matrix. Age, BMI, and lifestyle are compounding biological/behavioral risks. In contrast, `plan_type` is an administrative financial choice that dictates the baseline pricing structure. Treating it as an independent factor ensures the regression model can accurately weigh a customer's physical risks against the tier of insurance they purchased.
+
+
+## 3. Descriptive Analysis
+
+In this section, I conducted an exploratory descriptive analysis using the newly engineered dataset. The goal is to understand the baseline distribution of insurance costs and to verify the financial impact of the different risk groups I created.
+
+### 3.1 Distribution of Insurance Costs
+First, I needed to understand how the target variable (`charges`) is distributed across the entire customer base. I generated a statistical summary and a histogram to visualize this distribution.
+
+```{r descriptive-distribution, message=FALSE, warning=FALSE}
+# Statistical summary of the target variable
+summary(engineered_data$charges)
+
+# Figure 1: Histogram of Insurance Charges
+ggplot(engineered_data, aes(x = charges)) +
+  geom_histogram(bins = 30, fill = "#2c7bb6", color = "white", alpha = 0.8) +
+  scale_x_continuous(labels = scales::dollar_format()) +
+  theme_minimal() +
+  labs(x = "Insurance Charges", y = "Number of Customers")
+```
+
+**Interpretation of Figure 1:**
+The statistical summary and histogram reveal that insurance charges are heavily right-skewed. The majority of customers are clustered in the lower cost brackets, with the median charge being significantly lower than the mean. This indicates that while most people incur baseline medical costs, a smaller group of high-risk individuals incurs massive medical bills, dragging the average upward. This skewness highlights the importance of identifying high-risk categories in the following visualizations.
+
+### 3.2 Impact of Physical Condition on Costs
+Next, I analyzed my engineered `physical_condition` matrix to see if combining age, BMI, and chronic conditions successfully segmented the customers into distinct financial tiers.
+
+```{r descriptive-physical, message=FALSE, warning=FALSE}
+# Figure 2: Insurance Charges by Physical Condition
+ggplot(engineered_data, aes(x = physical_condition, y = charges, fill = physical_condition)) +
+  geom_boxplot(alpha = 0.8) +
+  scale_y_continuous(labels = scales::dollar_format()) +
+  scale_fill_brewer(palette = "Reds") + 
+  theme_minimal() +
+  theme(legend.position = "none") +
+  labs(x = "Physical Condition Tier", y = "Insurance Charges")
+```
+
+**Interpretation of Figure 2:**
+This boxplot clearly demonstrates how compounding physical risks multiply insurance costs. Customers in the baseline tier have the lowest median costs and a very tight distribution. As physical risk increases into the moderate, high, and extreme categories, both the median cost and the variance (the height of the boxes) increase drastically. The `extreme_risk` group isolates the most expensive customers in the dataset, proving that this engineered dimension successfully captures severe financial risk.
+
+### 3.3 Impact of Lifestyle on Costs
+Behavioral habits, specifically smoking and exercise, are known to influence health outcomes. I plotted the engineered `lifestyle` matrix against insurance charges to visualize these financial differences.
+
+```{r descriptive-lifestyle, message=FALSE, warning=FALSE}
+# Figure 3: Insurance Charges by Lifestyle Profile
+ggplot(engineered_data, aes(x = lifestyle, y = charges, fill = lifestyle)) +
+  geom_boxplot(alpha = 0.8) +
+  scale_y_continuous(labels = scales::dollar_format()) +
+  scale_fill_brewer(palette = "Blues") + 
+  theme_minimal() +
+  theme(legend.position = "none") +
+  labs(x = "Lifestyle Profile", y = "Insurance Charges")
+```
+
+**Interpretation of Figure 3:**
+Figure 3 illustrates a clear divide driven primarily by smoking status. Customers in the healthy and `sedentary_nonsmoker` categories have relatively low and tightly grouped costs, indicating that lacking exercise alone does not drastically spike baseline insurance prices. However, once smoking is introduced (`smoker_active` and `high_risk`), the median costs jump significantly. The data shows that smoking is a dominant behavioral cost driver, effectively doubling the baseline cost regardless of a customer's exercise habits.
+
+### 3.4 Summary Table: Plan Type and Historical Risk
+Finally, to understand the intersection of administrative choices and past behavior, I generated a summary table grouping the dataset by `plan_type` and `historical_risk`. 
+
+```{r descriptive-table, message=FALSE, warning=FALSE}
+# Create a summary table calculating the count, mean, and median
+table_data <- engineered_data %>%
+  group_by(plan_type, historical_risk) %>%
+  summarise(
+    Customer_Count = n(),
+    Average_Cost = mean(charges),
+    Median_Cost = median(charges),
+    .groups = "drop"
+  ) %>%
+  # Format the numbers as currency for readability
+  mutate(
+    Average_Cost = scales::dollar(Average_Cost),
+    Median_Cost = scales::dollar(Median_Cost)
+  )
+
+# Print the table with clean formatting
+knitr::kable(
+  table_data, 
+  col.names = c("Plan Type", "Historical Risk", "Number of Customers", "Average Cost", "Median Cost"),
+  align = "llccc",
+  caption = "Table 1: Cost Summary by Plan Type and Historical Risk"
+)
+```
+
+**Interpretation of Table 1:**
+The table provides clear numerical evidence of two distinct cost drivers. First, moving from a `basic` plan up to a `premium` plan systematically increases both the median and average costs across all risk tiers, reflecting the higher baseline pricing of premium coverage. Second, within any given plan type, transitioning from a `clean_record` to `frequent_claims` causes another distinct jump in costs. This confirms that historical risk remains a strong financial predictor regardless of the insurance tier a customer selects.
+
+### 3.5 Variables Selected for Further Investigation
+To explicitly answer which variables seem most interesting to investigate further: the descriptive analysis confirms that all four of the retained features—`physical_condition`, `lifestyle`, `historical_risk`, and `plan_type`—show distinct and significant impacts on the distribution of costs. Specifically, the massive cost spikes associated with the `extreme_risk` physical tier and the `high_risk` lifestyle (smoking) make them highly interesting candidates for the predictive modeling phase. Because each of these variables demonstrates clear differences between groups, I carry all of them forward into the regression analysis to quantify their exact mathematical impact on predicting insurance charges.
+
+## 4. Regression Analysis
+
+### 4.1 Model Selection and Justification
+To predict the target variable (`charges`), I built a multiple linear regression model. For the predictors, I selected the four variables finalized in Step 3: `physical_condition`, `historical_risk`, `lifestyle`, and `plan_type`. 
+
+**Justification:** I chose these specific predictors because my descriptive analysis proved they successfully capture the complex, compounding nature of insurance risk. Instead of feeding the model noisy, independent variables (like raw age or raw BMI), I am feeding it data-driven dimensions. This prevents the model from missing interactions (e.g., the combined risk of being old, obese, and sick) and provides a much cleaner, more interpretable output.
+
+```{r regression-model}
+# Fit the multiple linear regression model
+insurance_model <- lm(charges ~ physical_condition + historical_risk + lifestyle + plan_type, data = engineered_data)
+
+# Display the statistical summary of the model
+summary(insurance_model)
+```
+
+### 4.2 Interpretation of Regression Results
+The multiple linear regression model yielded an Adjusted R-squared of 0.7117, meaning that these four categorical dimensions successfully explain over 71% of the variance in insurance charges. Furthermore, every single predictor in the model is highly statistically significant (p-value < 0.001).
+
+**Understanding the Coefficients:**
+The `(Intercept)` represents our baseline customer: a generally healthy, sedentary non-smoker with a clean record on a basic plan. Their baseline cost is strongly established at **$5,344**. The estimates show exactly how much financial penalty each risk tier adds to that baseline:
+
+* **Physical Risk:** Moving into the `moderate` or `high` physical risk tiers adds between $1,486 and $3,676. However, reaching the `extreme_risk` tier (older, obese, chronic condition) massively penalizes the baseline by adding **$7,089**.
+
+* **Historical Risk:** Having a single past incident adds $1,165, while frequent claims add $2,301.
+
+* **Lifestyle:** Smoking is the most expensive behavior in the model. Even active smokers add $7,431 to their cost, while high-risk smokers (sedentary) add an astonishing **$8,817** to the baseline.
+
+### 4.3 Model Diagnostics and Limitations
+
+**Which variables have the greatest impact?**
+
+By looking at the magnitude of the estimates, `lifestyle` (specifically the choice to smoke) and `physical_condition` (the combination of age, obesity, and chronic illness) are the absolute largest drivers of insurance costs. A high-risk lifestyle alone more than doubles the baseline cost.
+
+**Are the results reasonable?**
+
+Yes, the results align perfectly with biological and actuarial reality. It is entirely logical that a compounding physical condition and the choice to smoke would cause the highest medical expenditures. It is also mathematically consistent that higher-tier insurance plans (`premium`) are correlated with higher overall charges.
+
+**Limitations of the Model:**
+While the model is highly interpretable, there are two primary limitations to this approach:
+
+1.  **Loss of Continuous Variance:** By engineering continuous variables (`age` and `bmi`) into distinct categorical tiers (e.g., Age < 44), I intentionally sacrificed some predictive granularity. A model utilizing raw numeric variables might yield a higher R-squared, but this categorical model is significantly more practical for defining real-world insurance policy brackets.
+
+2.  **Endogeneity in Plan Type:** I included `plan_type` as a predictor, but it suffers from a causal limitation known as adverse selection. A customer's choice of plan is not strictly an independent variable; a high-risk individual is more likely to select a premium plan because they anticipate high costs. Therefore, `plan_type` is partially entangled with the biological variables, making it difficult to isolate its pure, independent effect on the final charges.
+
+## 5. Interpretation and Conclusions
+
+### 5.1 Factors with the Clearest Connection to Costs
+Based on both the descriptive and regression analyses, **lifestyle choices (specifically smoking)** and **compounding physical conditions (the combination of advanced age, obesity, and chronic illness)** have the most significant and undeniable impact on insurance costs. The choice to smoke, especially when combined with a sedentary lifestyle, is the single strongest financial predictor in the dataset, adding over $8,800 to a customer's baseline cost.
+
+### 5.2 What the Analysis Shows
+The overall analysis demonstrates that insurance costs are not random, nor are they driven by isolated variables. Instead, they are driven by compounding risk. A customer who is older or heavier incurs some additional baseline costs, but when those biological factors combine with a chronic condition or a poor lifestyle choice, the financial risk multiplies exponentially. The analysis also validates that past behavior (prior claims and accidents) remains a highly reliable metric for predicting future medical expenses.
+
+### 5.3 What the Model Does Not Capture
+While the model successfully explains over 71% of the variance in costs, it has inherent blind spots:
+
+1. **Unmeasured Variables:** The dataset lacks critical underlying information. For example, the model does not capture genetics, dietary habits, or the specific severity of the chronic conditions—all of which heavily influence real-world medical bills.
+
+2. **Intra-Tier Variance:** Because I intentionally engineered continuous variables (`age` and `bmi`) into categorical risk tiers to mimic business logic, the model cannot capture the financial difference between two individuals within the same tier (e.g., a 45-year-old and a 62-year-old are mathematically treated identically in the model).
+
+### 5.4 Potential Improvements
+To improve the accuracy and robustness of the analysis in the future, several steps could be taken:
+
+* **Advanced Algorithmic Approaches:** Instead of manually engineering interaction matrices, utilizing advanced machine learning models (such as Random Forest or Gradient Boosting) would allow the algorithm to automatically detect complex, non-linear interactions between continuous variables.
+
+* **Richer Data Collection:** Gathering socioeconomic data (such as income level or occupation risk) could provide a much deeper explanation of why certain groups incur higher costs.
+
+* **Hybrid Regression Modeling:** Building a more complex model that strategically includes both the engineered risk tiers (for business interpretability) and penalized continuous variables (for mathematical precision) could recapture some of the predictive accuracy lost during categorization.
+
+## 6. Self-Reflection
+
+**What do I think I did well?**
+
+I think creating new dimensions went well. Instead of just guessing where to split the ages or the BMI, I used the decision trees and the WHO guidelines to help me. It was a good experience to see how you can use basic rules and simple algorithms to organize data logically before running a model.
+
+**What was the hardest part?**
+
+The most confusing (but also the most entertaining) and difficult part for me was seeing the model's accuracy (R-squared) drop. When I tested the raw numbers first, the score was higher. I used more than 10 different tests to explore how the Adjusted R-squared value varies. For each model, I needed to give up on something. Exploring the different trade-offs was a bit hard to wrap my head around, but the whole process was quite stimulating.
+
+**Which grade does this submission correspond to (G or VG)?**
+
+I think my submission corresponds to a VG but since I am handing it in late, I can only aim for **G**. 
+
+**Justification based on assignment requirements:**
+I base this on the fact that I put effort into completing all the required steps in the instructions. I engineered new variables based on the data, I created the four required figures and tables with explanations, I ran the regression model, and I spent time trying to honestly understand and write down the limitations of what my model could and could not do.
